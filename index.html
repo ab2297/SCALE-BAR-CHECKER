@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scale Bar Checker</title>
+<meta name="claude:search" content="A tool to check scale bars on images. Load or paste an image, set the scale with an adjustable line, then measure with a second line that shows the true length. Also known as a scale bar calibration or image ruler.">
+<style>
+:root{--bg:#f4f5f7;--panel:#fff;--ink:#1c1f24;--mute:#626a76;--line:#d5d9df;--accent:#2457d6;--stage:#1b1d21}
+@media(prefers-color-scheme:dark){:root{--bg:#131519;--panel:#1d2025;--ink:#e8eaee;--mute:#9aa2ae;--line:#333842;--accent:#6c93ff;--stage:#0b0c0e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.4 system-ui,sans-serif;display:flex;flex-direction:column;height:100vh}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line)}
+button,input,select{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:5px 11px}
+button{cursor:pointer}button.go{background:var(--accent);border-color:var(--accent);color:#fff}
+button:disabled{opacity:.4;cursor:default}
+input[type=number]{width:100px}
+#msg{color:var(--mute)}
+#result{font-weight:600;font-size:18px;font-variant-numeric:tabular-nums}
+#stage{flex:1;min-height:300px;overflow:auto;background:var(--stage);position:relative}
+#stage.drag{outline:3px dashed var(--accent);outline-offset:-6px}
+#empty{position:absolute;inset:0;display:grid;place-content:center;text-align:center;color:#aab;padding:20px}
+svg{display:block;touch-action:none}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="bar">
+  <button id="load">Load image</button><input type="file" id="file" accept="image/*,.tif,.tiff" hidden>
+  <button id="set" disabled>Set SCALE</button>
+  <span id="cal" hidden>Line 1 is <input type="number" id="known" min="0" step="any" placeholder="e.g. 100"> <select id="unit"><option>µm</option><option>nm</option><option>mm</option></select></span>
+  <button id="fin" class="go" hidden>FINALIZE</button>
+  <span id="meas" hidden>Set line 2 to exactly <input type="number" id="exact" min="0" step="any"> <span id="u2"></span></span>
+  <span style="margin-left:auto">Zoom <button id="zo">−</button> <button id="zi">+</button> <button id="fit">Fit</button></span>
+</div>
+<div class="bar"><span id="result"></span><span id="msg">Load, drop, or paste (Ctrl/⌘+V) an image.</span></div>
+<div id="stage"><div id="empty">Paste a screenshot with Ctrl/⌘+V,<br>drop a file here, or click Load image.</div><svg id="svg" hidden></svg></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pako/1.0.11/pako.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/utif@3.1.0/UTIF.js"></script>
+<script>
+const $=id=>document.getElementById(id), svg=$('svg'), stage=$('stage'), NS='http://www.w3.org/2000/svg';
+let W=0,H=0,z=1,url='',l1=null,l2=null,ppu=0,mode='idle',drag=null,last=null,seq=0;
+
+function el(tag,a){const e=document.createElementNS(NS,tag);for(const k in a)e.setAttribute(k,a[k]);return e}
+const len=l=>Math.hypot(l[1].x-l[0].x,l[1].y-l[0].y);
+const fmt=v=>Number(v.toPrecision(4)).toString();
+
+function draw(){
+  if(!W)return;
+  svg.setAttribute('viewBox',`0 0 ${W} ${H}`);svg.setAttribute('width',W*z);svg.setAttribute('height',H*z);
+  svg.replaceChildren(el('image',{href:url,width:W,height:H}));
+  line(l1,'#ffd400','1',mode==='cal');line(l2,'#00e5ff','2',mode==='meas');
+  const r=$('result');
+  if(mode==='meas'){r.textContent=`Line 2 = ${fmt(len(l2)/ppu)} ${$('unit').value}`;
+    $('msg').textContent=`${fmt(len(l2))} px · scale ${fmt(1/ppu)} ${$('unit').value}/px`;}
+  else r.textContent=mode==='cal'?`Line 1 = ${fmt(len(l1))} px`:'';
+}
+function line(l,color,name,active){
+  if(!l)return;
+  const [a,b]=l, d=len(l)||1, nx=-(b.y-a.y)/d*9/z, ny=(b.x-a.x)/d*9/z;
+  const seg=(x1,y1,x2,y2,w,c)=>svg.append(el('line',{x1,y1,x2,y2,stroke:c,'stroke-width':w,'vector-effect':'non-scaling-stroke'}));
+  seg(a.x,a.y,b.x,b.y,4,'#000');seg(a.x,a.y,b.x,b.y,2,color);
+  for(const p of l)seg(p.x-nx,p.y-ny,p.x+nx,p.y+ny,2,color);
+  if(active){
+    const body=el('line',{x1:a.x,y1:a.y,x2:b.x,y2:b.y,stroke:'transparent','stroke-width':14,'vector-effect':'non-scaling-stroke',style:'cursor:move'});
+    body.dataset.i='body';svg.append(body);
+    l.forEach((p,i)=>{const c=el('circle',{cx:p.x,cy:p.y,r:8/z,fill:'transparent',stroke:color,'stroke-width':1.5,'vector-effect':'non-scaling-stroke',style:'cursor:crosshair'});c.dataset.i=i;svg.append(c)});
+  }
+  const t=el('text',{x:(a.x+b.x)/2,y:(a.y+b.y)/2-12/z,fill:color,stroke:'#000','stroke-width':3/z,'paint-order':'stroke','font-size':14/z,'text-anchor':'middle','pointer-events':'none'});
+  t.textContent=name;svg.append(t);
+}
+const active=()=>mode==='cal'?l1:mode==='meas'?l2:null;
+function pos(e){const r=svg.getBoundingClientRect();return{x:(e.clientX-r.left)/z,y:(e.clientY-r.top)/z}}
+const clamp=p=>({x:Math.max(0,Math.min(W,p.x)),y:Math.max(0,Math.min(H,p.y))});
+
+svg.addEventListener('pointerdown',e=>{
+  const i=e.target.dataset.i;if(i===undefined)return;
+  e.preventDefault();svg.setPointerCapture(e.pointerId);
+  drag={i,start:pos(e),orig:active().map(p=>({...p}))};last=i;document.activeElement.blur();
+});
+svg.addEventListener('pointermove',e=>{
+  if(!drag)return;
+  const l=active(),p=pos(e);
+  if(drag.i==='body'){
+    let dx=p.x-drag.start.x,dy=p.y-drag.start.y;
+    const xs=drag.orig.map(q=>q.x),ys=drag.orig.map(q=>q.y);
+    dx=Math.max(-Math.min(...xs),Math.min(W-Math.max(...xs),dx));dy=Math.max(-Math.min(...ys),Math.min(H-Math.max(...ys),dy));
+    drag.orig.forEach((q,k)=>l[k]={x:q.x+dx,y:q.y+dy});
+  }else{
+    const k=+drag.i,o=l[1-k],q=clamp(p);
+    if(e.shiftKey){Math.abs(q.x-o.x)>Math.abs(q.y-o.y)?q.y=o.y:q.x=o.x}
+    l[k]=q;
+  }
+  draw();
+});
+svg.addEventListener('pointerup',()=>drag=null);
+svg.addEventListener('pointercancel',()=>drag=null);
+
+addEventListener('keydown',e=>{
+  const l=active(),d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
+  if(!l||!d||/INPUT|SELECT/.test(e.target.tagName))return;
+  e.preventDefault();
+  const s=e.shiftKey?10:1,which=last==='0'||last==='1'?[+last]:[0,1];
+  for(const k of which)l[k]=clamp({x:l[k].x+d[0]*s,y:l[k].y+d[1]*s});
+  draw();
+});
+
+function newLine(yOff){
+  const cx=(stage.scrollLeft+Math.min(stage.clientWidth,W*z)/2)/z, cy=(stage.scrollTop+Math.min(stage.clientHeight,H*z)/2)/z;
+  const h=Math.min(stage.clientWidth/z,W)/5, y=Math.min(H,cy+yOff/z);
+  return [clamp({x:cx-h,y}),clamp({x:cx+h,y})];
+}
+function ui(){
+  $('set').disabled=!W;$('set').textContent=mode==='meas'?'Reset SCALE':'Set SCALE';
+  $('cal').hidden=$('fin').hidden=mode!=='cal';$('meas').hidden=mode!=='meas';$('u2').textContent=$('unit').value;
+}
+$('set').onclick=()=>{mode='cal';l1=l1||newLine(0);l2=null;last=null;ui();
+  $('msg').textContent='Drag the ends of line 1 onto a known length (Shift = straight, arrows = 1 px), type that length, then FINALIZE.';draw()};
+$('fin').onclick=()=>{
+  const v=parseFloat($('known').value);
+  if(!(v>0)||len(l1)<1){$('msg').textContent='Enter the true length of line 1 (greater than 0) first.';$('known').focus();return}
+  ppu=len(l1)/v;mode='meas';l2=newLine(40);last=null;$('exact').value='';ui();draw();
+};
+$('exact').oninput=()=>{
+  const v=parseFloat($('exact').value);if(!(v>0))return;
+  const [a,b]=l2,d=len(l2),ux=d?(b.x-a.x)/d:1,uy=d?(b.y-a.y)/d:0,n=v*ppu;
+  l2=[a,{x:a.x+ux*n,y:a.y+uy*n}];draw();
+};
+
+function setZoom(n){z=Math.max(.05,Math.min(16,n));draw()}
+const fit=()=>W&&setZoom(Math.min(stage.clientWidth/W,stage.clientHeight/H,4));
+$('zi').onclick=()=>setZoom(z*1.5);$('zo').onclick=()=>setZoom(z/1.5);$('fit').onclick=fit;
+
+function show(src,w,h){
+  url=src;W=w;H=h;l1=l2=null;ppu=0;mode='idle';$('known').value='';
+  $('empty').hidden=true;svg.removeAttribute('hidden');ui();fit();
+  $('msg').textContent=`Image ${w} × ${h} px. Click Set SCALE.`;
+}
+function tiffToURL(buf){
+  const ifds=UTIF.decode(buf),f=ifds[0];UTIF.decodeImage(buf,f);
+  const w=f.width,h=f.height,c=document.createElement('canvas');c.width=w;c.height=h;
+  const g=c.getContext('2d'),im=g.createImageData(w,h);
+  if(f.t258&&f.t258[0]===16&&(!f.t277||f.t277[0]===1)){
+    const d=f.data,n=w*h;let lo=65535,hi=0;
+    for(let i=0;i<n;i++){const v=d[2*i]|d[2*i+1]<<8;if(v<lo)lo=v;if(v>hi)hi=v}
+    const k=255/((hi-lo)||1);
+    for(let i=0;i<n;i++){const v=((d[2*i]|d[2*i+1]<<8)-lo)*k;im.data.set([v,v,v,255],4*i)}
+  }else im.data.set(UTIF.toRGBA8(f));
+  g.putImageData(im,0,0);return{url:c.toDataURL(),w,h};
+}
+async function open(file){
+  if(!file)return;
+  const mine=++seq;
+  try{
+    if(/tiff?$/i.test(file.type)||/\.tiff?$/i.test(file.name||'')){
+      const t=tiffToURL(await file.arrayBuffer());if(mine===seq)show(t.url,t.w,t.h);
+    }else{
+      const u=await new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result);r.onerror=no;r.readAsDataURL(file)});
+      const i=new Image();i.src=u;await i.decode();if(mine===seq)show(u,i.naturalWidth,i.naturalHeight);
+    }
+  }catch(err){$('msg').textContent='Could not open that file. Try PNG, JPEG or TIFF, or paste a screenshot.'}
+}
+$('load').onclick=()=>$('file').click();
+$('file').onchange=e=>{open(e.target.files[0]);e.target.value=''};
+addEventListener('paste',e=>{
+  const it=[...e.clipboardData.items].find(i=>i.type.startsWith('image/'));
+  if(it){e.preventDefault();open(it.getAsFile())}
+});
+addEventListener('dragover',e=>{e.preventDefault();stage.classList.add('drag')});
+addEventListener('dragleave',()=>stage.classList.remove('drag'));
+addEventListener('drop',e=>{e.preventDefault();stage.classList.remove('drag');open(e.dataTransfer.files[0])});
+</script>
+</body>
+</html>
